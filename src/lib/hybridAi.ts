@@ -256,7 +256,7 @@ export async function runHybridInference(params: {
     try {
       const model = getGenerativeModel(ai, {
         mode: MODE_MAP[params.mode],
-        inCloudParams: { model: 'gemini-2.5-flash' },
+        inCloudParams: { model: 'gemini-3.8-flash' },
       } as any);
 
       const result = await model.generateContent(params.prompt);
