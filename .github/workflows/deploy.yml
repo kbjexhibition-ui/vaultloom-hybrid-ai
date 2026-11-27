@@ -27,7 +27,15 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npm run build
+      - name: Build VaultLoom with Firebase AI Logic Web Config
+        env:
+          VITE_FIREBASE_API_KEY: "AIzaSyCNCDiWgPhvLroPGTHNx11PXV9EiGsOU88"
+          VITE_FIREBASE_AUTH_DOMAIN: "vaultloom-hybrid-ai.firebaseapp.com"
+          VITE_FIREBASE_PROJECT_ID: "vaultloom-hybrid-ai"
+          VITE_FIREBASE_STORAGE_BUCKET: "vaultloom-hybrid-ai.firebasestorage.app"
+          VITE_FIREBASE_MESSAGING_SENDER_ID: "680557563455"
+          VITE_FIREBASE_APP_ID: "1:680557563455:web:873f792f6620876ae6b28a"
+        run: npm run build
       - uses: actions/upload-pages-artifact@v3
         with:
           path: ./dist
