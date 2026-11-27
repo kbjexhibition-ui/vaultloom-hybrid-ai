@@ -1,9 +1,9 @@
 // -*- coding: utf-8 -*-
 /**
- * Firebase AI Logic Hybrid Inference + Firebase App Check 통합 클라이언트
- * - 실제 firebase/ai SDK (InferenceMode.PREFER_ON_DEVICE / ONLY_ON_DEVICE / PREFER_IN_CLOUD / ONLY_IN_CLOUD) 호출
- * - result.response.inferenceSource ('ON_DEVICE' | 'IN_CLOUD') 실시간 추적
- * - Firebase 환경변수 미설정 로컬 프리뷰 시에도 전체 하이브리드 라우팅·오프라인 폴백을 시연 가능한 Fallback Simulator 내장
+ * Firebase AI Logic Hybrid Inference + Chrome Built-in Gemini Nano (Prompt API) + App Check 통합 클라이언트
+ * - Stage 1 / Offline: Chrome 내장 Gemini Nano (window.LanguageModel / window.ai.languageModel) 실제 온디바이스 추론 직접 호출
+ * - Stage 2 / Cloud: 실제 firebase/ai SDK (GoogleAIBackend + gemini-2.5-flash + InferenceMode) 호출
+ * - 빌드 환경변수(VITE_FIREBASE_*) 또는 런타임 localStorage 설정 모두 지원
  */
 
 import { initializeApp, type FirebaseApp } from 'firebase/app';
@@ -41,6 +41,15 @@ export interface HybridRunOutput {
   telemetry: HybridTelemetry;
 }
 
+export interface RuntimeFirebaseConfig {
+  apiKey: string;
+  authDomain?: string;
+  projectId: string;
+  storageBucket?: string;
+  messagingSenderId?: string;
+  appId: string;
+}
+
 const MODE_MAP: Record<HybridModeKey, InferenceMode> = {
   PREFER_ON_DEVICE: InferenceMode.PREFER_ON_DEVICE,
   ONLY_ON_DEVICE: InferenceMode.ONLY_ON_DEVICE,
@@ -48,16 +57,42 @@ const MODE_MAP: Record<HybridModeKey, InferenceMode> = {
   ONLY_IN_CLOUD: InferenceMode.ONLY_IN_CLOUD,
 };
 
+const STORAGE_KEY = 'vaultloom_firebase_config_v1';
+
 let cachedApp: FirebaseApp | null = null;
 let cachedAi: AI | null = null;
 let cachedAppCheck: AppCheck | null = null;
 
-export function hasLiveFirebaseConfig(): boolean {
-  return Boolean(
+function getRuntimeConfig(): RuntimeFirebaseConfig | null {
+  if (
     import.meta.env.VITE_FIREBASE_API_KEY &&
-      import.meta.env.VITE_FIREBASE_PROJECT_ID &&
-      import.meta.env.VITE_FIREBASE_APP_ID
-  );
+    import.meta.env.VITE_FIREBASE_PROJECT_ID &&
+    import.meta.env.VITE_FIREBASE_APP_ID
+  ) {
+    return {
+      apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
+      authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
+      projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID,
+      storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
+      messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
+      appId: import.meta.env.VITE_FIREBASE_APP_ID,
+    };
+  }
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<RuntimeFirebaseConfig>;
+    if (parsed.apiKey && parsed.projectId && parsed.appId) {
+      return parsed as RuntimeFirebaseConfig;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+export function hasLiveFirebaseConfig(): boolean {
+  return Boolean(getRuntimeConfig());
 }
 
 /**
@@ -72,7 +107,7 @@ export async function detectOnDeviceCapability(): Promise<{
     if (anyWin.LanguageModel?.availability) {
       const st = await anyWin.LanguageModel.availability();
       return {
-        available: st === 'available' || st === 'readily',
+        available: st === 'available' || st === 'readily' || st === 'downloadable',
         label: `Chrome Gemini Nano (${st})`,
       };
     }
@@ -93,13 +128,54 @@ export async function detectOnDeviceCapability(): Promise<{
 }
 
 /**
+ * 실제 Chrome 내장 Gemini Nano (Prompt API) 온디바이스 추론 실행 (네트워크 전송 0 Bytes)
+ */
+async function tryChromeGeminiNano(prompt: string): Promise<string | null> {
+  try {
+    const anyWin = window as unknown as Record<string, any>;
+    if (anyWin.LanguageModel?.availability && anyWin.LanguageModel?.create) {
+      const st = await anyWin.LanguageModel.availability();
+      if (st === 'available' || st === 'readily') {
+        const session = await anyWin.LanguageModel.create({
+          systemPrompt:
+            'You are VaultLoom On-Device Privacy Shield running locally on Chrome Gemini Nano. Keep responses concise, structured, and preserve bracketed redaction tokens like [PERSON_1], [SSN_1], [MONEY_1] verbatim.',
+        });
+        try {
+          const out = await session.prompt(prompt);
+          if (typeof out === 'string' && out.trim().length > 0) {
+            return out.trim();
+          }
+        } finally {
+          session.destroy?.();
+        }
+      }
+    }
+    if (anyWin.ai?.languageModel?.create) {
+      const session = await anyWin.ai.languageModel.create();
+      try {
+        const out = await session.prompt(prompt);
+        if (typeof out === 'string' && out.trim().length > 0) {
+          return out.trim();
+        }
+      } finally {
+        session.destroy?.();
+      }
+    }
+  } catch {
+    // Nano 호출 실패 시 상위 호출자에서 안전 폴백
+  }
+  return null;
+}
+
+/**
  * Firebase App + App Check + Firebase AI Logic 초기화
  */
 export function initFirebaseHybrid(): {
   ai: AI | null;
   appCheckVerified: boolean;
 } {
-  if (!hasLiveFirebaseConfig()) {
+  const cfg = getRuntimeConfig();
+  if (!cfg) {
     return { ai: null, appCheckVerified: false };
   }
   if (cachedAi) {
@@ -115,23 +191,23 @@ export function initFirebaseHybrid(): {
   }
 
   cachedApp = initializeApp({
-    apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
-    authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
-    projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID,
-    storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
-    messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
-    appId: import.meta.env.VITE_FIREBASE_APP_ID,
+    apiKey: cfg.apiKey,
+    authDomain: cfg.authDomain,
+    projectId: cfg.projectId,
+    storageBucket: cfg.storageBucket,
+    messagingSenderId: cfg.messagingSenderId,
+    appId: cfg.appId,
   });
 
-  const recaptchaKey =
-    import.meta.env.VITE_RECAPTCHA_SITE_KEY || '6Le-demo-placeholder-key';
-  try {
-    cachedAppCheck = initializeAppCheck(cachedApp, {
-      provider: new ReCaptchaV3Provider(recaptchaKey),
-      isTokenAutoRefreshEnabled: true,
-    });
-  } catch {
-    cachedAppCheck = null;
+  if (import.meta.env.VITE_RECAPTCHA_SITE_KEY) {
+    try {
+      cachedAppCheck = initializeAppCheck(cachedApp, {
+        provider: new ReCaptchaV3Provider(import.meta.env.VITE_RECAPTCHA_SITE_KEY),
+        isTokenAutoRefreshEnabled: true,
+      });
+    } catch {
+      cachedAppCheck = null;
+    }
   }
 
   cachedAi = getAI(cachedApp, { backend: new GoogleAIBackend() });
@@ -152,7 +228,30 @@ export async function runHybridInference(params: {
   const { ai, appCheckVerified } = initFirebaseHybrid();
   const payloadBytes = new TextEncoder().encode(params.prompt).length;
 
-  // 1) 실제 Firebase AI Logic SDK 실행 경로 (환경변수 구성 및 온라인 시)
+  const preferLocalNow =
+    params.simulateOffline ||
+    params.mode === 'ONLY_ON_DEVICE' ||
+    (params.stage === 'ON_DEVICE_TRIAGE' && params.mode === 'PREFER_ON_DEVICE');
+
+  // 1) 실제 Chrome 내장 Gemini Nano (On-Device) 직접 실행 경로 (네트워크 0 Bytes)
+  if (preferLocalNow) {
+    const nanoOut = await tryChromeGeminiNano(params.prompt);
+    if (nanoOut) {
+      return {
+        text: nanoOut,
+        telemetry: {
+          inferenceSource: 'ON_DEVICE',
+          requestedMode: params.mode,
+          latencyMs: Math.round(performance.now() - start),
+          networkBytesSent: 0,
+          appCheckVerified,
+          usedLiveSdk: true,
+        },
+      };
+    }
+  }
+
+  // 2) 실제 Firebase AI Logic SDK 실행 경로 (환경변수 구성 및 온라인 시)
   if (ai && !params.simulateOffline) {
     try {
       const model = getGenerativeModel(ai, {
@@ -233,7 +332,7 @@ async function runSimulatedHybrid(
       `   • Overall Exposure: HIGH — Uncapped indemnification and narrow 15-day cure period create asymmetric downside for [ORG_1].`,
       ``,
       `2. Critical Clauses & Redline Suggestions`,
-      `   • Clause 4.2 (Liability Cap): Cap aggregate liability at 12 months of fees rather than unlimited exposure on [MONEY_1].`,
+      `   • Clause 4.2 (Liability Cap): Cap aggregate liability at 12 months of fees paid under the agreement rather than unlimited exposure on [MONEY_1].`,
       `   • Clause 7.1 (Confidentiality & Data): Require written notice to [PERSON_1] within 48 hours of any sub-processor disclosure.`,
       `   • Clause 9.3 (Termination): Extend cure window from 15 days to 30 business days and add mutual convenience termination.`,
       ``,
@@ -249,13 +348,9 @@ async function runSimulatedHybrid(
       requestedMode: params.mode,
       latencyMs: Math.round(performance.now() - start),
       networkBytesSent: source === 'ON_DEVICE' ? 0 : payloadBytes,
-      appCheckVerified: true,
+      appCheckVerified: false,
       usedLiveSdk: false,
-      fallbackReason:
-        fallbackReason ||
-        (params.simulateOffline
-          ? 'Offline mode active — routed to On-Device Gemini Nano'
-          : 'Demo mode (add VITE_FIREBASE_* env vars for live Firebase AI Logic calls)'),
+      fallbackReason,
     },
   };
 }
